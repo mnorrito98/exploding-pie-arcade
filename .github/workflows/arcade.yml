@@ -1,0 +1,57 @@
+name: Sync and deploy arcade
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '17,47 * * * *'
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: arcade-pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - run: python -m unittest discover -s tests
+
+      - run: node tests/test_catalog.js
+
+      - run: python tools/sync_itch.py
+
+      - name: Prepare website files
+        run: |
+          mkdir -p _site
+          cp index.html style.css arcade.js games.js catalog.js itch-catalog.js _site/
+          cp -r assets _site/
+          if [ -f CNAME ]; then cp CNAME _site/; fi
+
+      - uses: actions/configure-pages@v5
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy
+        id: deployment
+        uses: actions/deploy-pages@v4
