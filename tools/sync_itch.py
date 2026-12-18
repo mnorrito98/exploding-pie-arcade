@@ -5,6 +5,7 @@ import hashlib
 import json
 import re
 import sys
+import time
 from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit
@@ -114,6 +115,108 @@ def parse_profile(html):
         raise ValueError('No studio projects found; retaining the existing catalog. Check for profile layout changes or a blocked request.')
     return games
 
+
+def rgb(value, background='#ffffff'):
+    """Parse a theme's solid CSS color; blend translucent colors over its background."""
+    value = (value or '').strip().lower().removesuffix('!important').strip()
+    value = {'white':'#ffffff', 'black':'#000000', 'transparent':'#00000000'}.get(value, value)
+    if re.fullmatch(r'#[0-9a-f]{3,4}', value):
+        value = '#' + ''.join(ch * 2 for ch in value[1:])
+    alpha = 1.0
+    if re.fullmatch(r'#[0-9a-f]{6}([0-9a-f]{2})?', value):
+        channels = [int(value[i:i+2], 16) for i in (1,3,5)]
+        if len(value)==9:
+            alpha = int(value[7:9],16) / 255
+    else:
+        match = re.fullmatch(r'rgba?\(\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)(?:\s*,\s*(\d*\.?\d+)%?)?\s*\)',value)
+        if not match:
+            return None
+        channels = [float(x) for x in match.groups()[:3]]
+        if match.group(4) is not None:
+            alpha = float(match.group(4))
+            if '%' in value:
+                alpha /= 100
+    if not 0 <= alpha <= 1 or any(not 0<=c<=255 for c in channels):
+        return None
+    behind = [int(background[i:i+2],16) for i in (1,3,5)]
+    return '#' + ''.join(f'{round(c*alpha+b*(1-alpha)):02x}' for c,b in zip(channels, behind))
+
+def contrast(a,b):
+    def luminance(color):
+        x = [int(color[i:i+2],16)/255 for i in (1,3,5)]
+        x = [v/12.92 if v<=0.04045 else ((v+0.055)/1.055)**2.4 for v in x]
+        return sum(v*w for v,w in zip(x,(.2126,.7152,.0722)))
+    hi,lo=sorted((luminance(a),luminance(b)),reverse=True)
+    return (hi+.05)/(lo+.05)
+
+def readable(fg,bg):
+    if fg and contrast(fg,bg)>=4.5:
+        return fg
+    return max(('#000000','#ffffff'),key=lambda c:contrast(c,bg))
+
+def extract_theme(html):
+    tree=Tree()
+    tree.feed(html)
+    # Read only CSS, not descriptions or script text.
+    nodes=list(tree.root.walk())
+    css='\n'.join(n.text() for n in nodes if n.tag=='style')
+    css=re.sub(r'/\*.*?\*/','',css,flags=re.S)
+    variables={}
+    for key,value in re.findall(r'(--itchio_[a-z0-9_]+)\s*:\s*([^;{}]+)',css,re.I):
+        variables[key.lower()]=value.strip()
+    # The theme editor also puts colors in wrapper/inner_column CSS rules.
+    # Use these as fallback when an older page omits custom properties.
+    rules={}
+    for selectors,body in re.findall(r'([^{}]+)\{([^{}]*)\}',css):
+        for selector in selectors.split(','):
+            name=selector.strip()
+            if name in ('#wrapper','.wrapper','#inner_column','.inner_column','.inner_column a','.inner_column .button','#inner_column .button'):
+                props=rules.setdefault(name,{})
+                props.update((k.strip().lower(),v.strip()) for k,v in re.findall(r'([\w-]+)\s*:\s*([^;{}]+)',body))
+    wrapper={**rules.get('.wrapper',{}),**rules.get('#wrapper',{})}
+    inner={**rules.get('.inner_column',{}),**rules.get('#inner_column',{})}
+    button={**rules.get('.inner_column .button',{}),**rules.get('#inner_column .button',{})}
+    for n in nodes:
+        if n.attrs.get('id') in ('wrapper','inner_column'):
+            props = dict((k.strip().lower(),v.strip()) for k,v in re.findall(r'([\w-]+)\s*:\s*([^;{}]+)',n.attrs.get('style') or ''))
+            target=wrapper if n.attrs.get('id')=='wrapper' else inner
+            target.update(props)
+            variables.update({k:v for k,v in props.items() if k.startswith('--itchio_')})
+    bg=rgb(variables.get('--itchio_bg_color') or wrapper.get('background-color') or wrapper.get('background'))
+    panel=rgb(variables.get('--itchio_bg2_color') or inner.get('background-color') or inner.get('background'),bg or '#ffffff') or bg
+    accent=rgb(variables.get('--itchio_button_color') or variables.get('--itchio_link_color') or button.get('background-color') or button.get('background') or rules.get('.inner_column a',{}).get('color'),panel or '#ffffff')
+    text_color=rgb(variables.get('--itchio_text_color') or inner.get('color') or wrapper.get('color'),panel or '#ffffff')
+    marquee=rgb(variables.get('--itchio_button_fg_color') or button.get('color'),accent or '#ffffff')
+    if not panel or not accent:
+        return None
+    return dict(color=accent,dark=panel,light=readable(text_color,panel),marquee=readable(marquee or text_color,accent))
+
+def enrich_themes(games):
+    """Fetch public game themes server-side; keep the generic catalog on individual failures."""
+    for game in games:
+        url=project_url(game['url'])
+        if not url:
+            continue
+        try:
+            req=Request(url,headers={'User-Agent':'ExplodingPieStudiosArcade/2.1 (public theme sync)','Accept':'text/html'})
+            with urlopen(req, timeout=15) as response:
+                if project_url(response.url)!=url:
+                    raise ValueError('Unexpected project redirect')
+                data=response.read(10_000_001)
+                if len(data)>10_000_000:
+                    raise ValueError('Project page exceeded expected size')
+            palette=extract_theme(data.decode('utf-8',errors='replace'))
+            if not palette:
+                print('Theme not recognized: '+game['title']+' (using generic colors)')
+                continue
+            game.update(palette)
+            print(f"Theme: {game['title']} — {palette['color']} / {palette['dark']} / {palette['light']}")
+        except (OSError,ValueError) as e:
+            print(f"Theme unavailable: {game['title']} ({e}); using generic colors",file=sys.stderr)
+        finally:
+            time.sleep(.5)
+
+
 def script(games):
     return '// Generated itch.io catalog. Do not edit; customize games.js instead.\nwindow.ITCH_GAMES = '+json.dumps(games,ensure_ascii=True,indent=2)+';\n'
 
@@ -135,6 +238,8 @@ def main():
                     raise ValueError('Profile exceeded expected size')
                 html=html.decode('utf-8',errors='replace')
         games=parse_profile(html)
+        if not args.html:
+            enrich_themes(games)
         data=script(games)
         if not args.output.exists() or args.output.read_text(encoding='utf-8')!=data:
             tmp=args.output.with_suffix('.tmp')
