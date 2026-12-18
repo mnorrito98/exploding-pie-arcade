@@ -9,7 +9,7 @@
   const byURL = new Map(discovered.map(game => [canonical(game.url), game]));
   const known = originals.filter(game => byURL.has(canonical(game.url))).map(game => {
     const fresh = byURL.get(canonical(game.url));
-    return {...fresh, ...game, web: fresh.web};
+    return {...fresh, ...game, web: fresh.web, embed: game.embed || fresh.embed || ''};
   });
   const newGames = discovered.filter(game => !overrides.has(canonical(game.url)));
   window.ARCADE_GAMES = [...known, ...newGames];

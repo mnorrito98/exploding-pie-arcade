@@ -191,6 +191,62 @@ def extract_theme(html):
         return None
     return dict(color=accent,dark=panel,light=readable(text_color,panel),marquee=readable(marquee or text_color,accent))
 
+
+def official_embed(src, accent='#333333'):
+    """Recognize a public HTML upload, then use itch's supported external player.
+    Never use the raw CDN URL as a player, or an arbitrary iframe from a description.
+    """
+    try:
+        url=urlsplit(urljoin('https://itch.io/',src or ''))
+        if url.scheme!='https':
+            return ''
+        if url.netloc=='itch.io':
+            match=re.fullmatch(r'/embed-upload/([1-9][0-9]*)/?',url.path)
+        elif url.netloc in ('html-classic.itch.zone','html.itch.zone','v6p9d9t4.ssl.hwcdn.net'):
+            match=re.match(r'^/html/([1-9][0-9]*)/',url.path)
+        else:
+            return ''
+        if match:
+            color=accent.removeprefix('#') if re.fullmatch(r'#[0-9a-fA-F]{6}',accent) else '333333'
+            return f'https://itch.io/embed-upload/{match.group(1)}?color={color}'
+    except ValueError:
+        pass
+    return ''
+
+def read_playable_embed(html, accent='#333333'):
+    tree=Tree()
+    tree.feed(html)
+    for widget in tree.root.walk():
+        if not widget.has('html_embed_widget'):
+            continue
+        for frame in widget.walk():
+            if not frame.has('game_frame'):
+                continue
+            def dimension(key,fallback):
+                try:
+                    value=int(frame.attrs.get(key, ''))
+                    return value if 1<=value<=10000 else fallback
+                except (TypeError,ValueError):
+                    return fallback
+            width=dimension('data-width',960)
+            height=dimension('data-height',540)
+            for node in frame.walk():
+                if node.tag=='iframe':
+                    embed=official_embed(node.attrs.get('src'),accent)
+                    if embed:
+                        return dict(web=True,embed=embed,embedWidth=width,embedHeight=height)
+                pending=node.attrs.get('data-iframe')
+                if pending:
+                    embedded=Tree()
+                    embedded.feed(pending)
+                    for n in embedded.root.walk():
+                        if n.tag=='iframe':
+                            embed=official_embed(n.attrs.get('src'),accent)
+                            if embed:
+                                return dict(web=True,embed=embed,embedWidth=width,embedHeight=height)
+    return None
+
+
 def enrich_themes(games):
     """Fetch public game themes server-side; keep the generic catalog on individual failures."""
     for game in games:
@@ -205,12 +261,21 @@ def enrich_themes(games):
                 data=response.read(10_000_001)
                 if len(data)>10_000_000:
                     raise ValueError('Project page exceeded expected size')
-            palette=extract_theme(data.decode('utf-8',errors='replace'))
-            if not palette:
+            html=data.decode('utf-8',errors='replace')
+            palette=extract_theme(html)
+            if palette:
+                game.update(palette)
+                print(f"Theme: {game['title']} — {palette['color']} / {palette['dark']} / {palette['light']}")
+            else:
                 print('Theme not recognized: '+game['title']+' (using generic colors)')
-                continue
-            game.update(palette)
-            print(f"Theme: {game['title']} — {palette['color']} / {palette['dark']} / {palette['light']}")
+            player=read_playable_embed(html,game['color'])
+            if player:
+                game.update(player)
+                print(f"Playable embed: {game['title']} ({player['embedWidth']}x{player['embedHeight']})")
+            elif game['web']:
+                print('Web game: '+game['title']+' (embed not detected; itch.io link retained)')
+            else:
+                print('Download: '+game['title'])
         except (OSError,ValueError) as e:
             print(f"Theme unavailable: {game['title']} ({e}); using generic colors",file=sys.stderr)
         finally:

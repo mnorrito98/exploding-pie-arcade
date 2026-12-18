@@ -2,3 +2,6 @@
 
 /* Auto-generated cabinet titles use itch.io button foreground colors. */
 .cabtop{color:var(--marquee,var(--light))}
+.primary-link{display:inline-block;text-decoration:none;border-radius:5px;font-weight:700}
+.game-player-wrap{margin:auto;background:#111;width:100%;display:flex;justify-content:center}
+#playerContent{background:#111}
